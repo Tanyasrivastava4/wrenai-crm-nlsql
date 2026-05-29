@@ -1,0 +1,249 @@
+
+WrenAI Changes Tracker
+File 1: /src/utils.py
+Line: 203
+What was there before:
+pythonpath, content = doc.split("\n")
+What we changed to:
+pythonlines = doc.split("\n", 1)
+if len(lines) < 2:
+    continue
+path, content = lines
+Why: Service was crashing on startup when a document had no newline character.
+
+
+
+File 2: /src/pipelines/indexing/__init__.py
+Line: ~44
+What was there before:
+pythonawait store.delete_documents(filters)
+What we changed to:
+pythontry:
+    await store.delete_documents(filters)
+except Exception as e:
+    logger.warning(f"Project ID: {project_id}, Skipping clean - collection may not exist yet: {e}")
+Why: Deploy was crashing when Qdrant collections didn't exist yet on first run.
+
+
+
+File 3: /src/pipelines/generation/intent_classification.py
+Function: construct_db_schemas()
+What was there before:
+pythondb_schemas_in_ddl = []
+for table_schema in list(db_schemas.values()):
+    if table_schema["type"] == "TABLE":
+        ddl, _, _ = build_table_ddl(table_schema)
+        db_schemas_in_ddl.append(ddl)
+
+return db_schemas_in_ddl
+What we changed to:
+pythondb_schemas_in_ddl = []
+for table_name, table_schema in db_schemas.items():
+    if table_schema["type"] == "TABLE":
+        description = table_schema.get("description", "")
+        db_schemas_in_ddl.append(f"Table: {table_name}\nDescription: {description}")
+
+return db_schemas_in_ddl
+Why: Intent classification was sending full DDL of all tables to LLM — too many tokens. Now sends only table name + description which is much smaller.
+
+
+
+File 4: /src/pipelines/indexing/table_description.py
+Function: where columns are processed
+What was there before:
+python"columns": [column["name"] for column in payload.get("columns", [])]
+What we changed to:
+python"columns": [
+    column["name"]
+    for column in payload.get("columns", [])
+    if not column.get("relationship")
+]
+Why: Relationship columns (virtual joins) were being included in table descriptions sent to Qdrant — causing confusion in retrieval.
+
+
+
+File 5: Multiple generation pipeline files
+Files changed:
+/src/pipelines/generation/question_recommendation.py
+/src/pipelines/generation/semantics_description.py
+/src/pipelines/generation/chart_adjustment.py
+/src/pipelines/generation/sql_diagnosis.py
+/src/pipelines/generation/relationship_recommendation.py
+/src/pipelines/generation/sql_tables_extraction.py
+/src/pipelines/generation/sql_question.py
+/src/pipelines/generation/chart_generation.py
+/src/pipelines/generation/utils/sql.py
+/src/pipelines/retrieval/db_schema_retrieval.py
+/src/pipelines/generation/intent_classification.py
+What was there before (in each file):
+python"response_format": {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "retrieval_schema",
+        ...
+    },
+}
+What we changed to:
+python"response_format": {
+    "type": "json_object",
+}
+Why: Mistral-nemo via OpenRouter does not support json_schema response format. Changed to json_object which it supports.
+
+
+
+File 6: /src/pipelines/retrieval/db_schema_retrieval.py
+What we added: Logging statements in 3 functions
+Function 1 — construct_db_schemas():
+python# Added after db_schemas is built:
+logger.info("\n========== CONSTRUCT DB SCHEMAS ==========")
+for table_name, schema in db_schemas.items():
+    rel_cols = [col.get("name", "?") for col in schema.get("columns", []) if col.get("relationship")]
+    real_cols = [col.get("name", "?") for col in schema.get("columns", []) if not col.get("relationship")]
+    logger.info(f"TABLE: {table_name}")
+    logger.info(f"  REAL COLUMNS ({len(real_cols)}): {real_cols}")
+    logger.info(f"  RELATIONSHIP COLUMNS ({len(rel_cols)}): {rel_cols}")
+Function 2 — check_using_db_schemas_without_pruning():
+python# Added before the if statement:
+logger.info(f"\n========== TOKEN COUNT CHECK ==========")
+logger.info(f"TOTAL TOKENS: {_token_count}")
+logger.info(f"CONTEXT WINDOW SIZE: {context_window_size}")
+logger.info(f"COLUMN PRUNING FLAG: {enable_column_pruning}")
+Function 3 — prompt():
+python# Added before building prompt:
+logger.info(f"\n========== PROMPT TO LLM ==========")
+logger.info(f"NUMBER OF TABLES IN PROMPT: {len(db_schemas)}")
+for i, ddl in enumerate(db_schemas):
+    logger.info(f"TABLE {i+1} DDL (first 300 chars): {ddl[:300]}")
+Why: Added for debugging to see exactly what tables, columns and tokens are being sent to LLM.
+
+
+
+File 7: /src/pipelines/common.py
+Function: build_table_ddl()
+What we added:
+python# Added at start of function:
+import logging
+_logger = logging.getLogger("wren-ai-service")
+
+# Added before return:
+ddl_str = (
+    f"{content['comment']}CREATE TABLE {content['name']} (\n  "
+    + ",\n  ".join(columns_ddl)
+    + "\n);"
+)
+_logger.info(f"\n=== DDL FOR {content['name']} ===\n{ddl_str}\n")
+return (ddl_str, has_calculated_field, has_json_field)
+Why: Added for debugging to see exact DDL being sent to LLM for SQL generation.
+
+Config File: config.yaml
+Location: /home/intileo/Desktop/wren-ai/WrenAI/docker/config.yaml
+What was there before:
+yamlsettings:
+  table_retrieval_size: 50
+  table_column_retrieval_size: 50
+  enable_column_pruning: true
+What we changed to:
+yamlsettings:
+  table_retrieval_size: 10
+  table_column_retrieval_size: 100
+  enable_column_pruning: false
+Why:
+
+table_retrieval_size: 50 was sending 50 tables to LLM → 27,451 tokens → LLM overflow → JSON truncation error
+table_column_retrieval_size: 50 was not fetching enough columns per table
+enable_column_pruning: true was forcing an extra LLM call with all 50 tables → overflow
+
+
+
+SQLite Database Change
+File: /app/data/db.sqlite3 inside wrenai-wren-ui-1 container
+What we changed:
+sql-- Changed MySQL host from old to new
+UPDATE project 
+SET connection_info = json_replace(
+    connection_info, 
+    '$.host', 
+    '167.86.68.244'
+) 
+WHERE id=6;
+Before:
+json{"host": "213.136.77.55", "port": "3308", ...}
+After:
+json{"host": "167.86.68.244", "port": "3308", ...}
+Why: MySQL server host changed by the team.
+
+
+
+
+
+— config.yaml Qdrant Location Fix (COMPLETED)
+
+FILE:
+  /home/intileo/Desktop/wren-ai/WrenAI/docker/config.yaml
+
+WHAT WAS THERE BEFORE:
+  type: document_store
+  provider: qdrant
+  location: http://172.17.0.1:6337
+  embedding_model_dim: 1024
+  timeout: 120
+  recreate_index: true
+
+WHAT WE CHANGED IT TO:
+  type: document_store
+  provider: qdrant
+  location: http://qdrant:6333
+  embedding_model_dim: 1024
+  timeout: 120
+  recreate_index: true
+
+WHY THIS CHANGE WAS NEEDED:
+  config.yaml was pointing to my-qdrant-2 (172.17.0.1:6337)
+  which is outside the Docker wren network.
+  When wren-ai-service tried to index 115 tables,
+  it could not reach my-qdrant-2 reliably → timeout error.
+  Qdrant stayed empty after every restart.
+
+  my-qdrant-2 was a separate manually started container
+  that was NEVER actually connected to wren-ai-service.
+  It was a misunderstanding — we thought it was being used
+  but wren-ai-service was always trying to use it via
+  172.17.0.1:6337 which timed out during indexing.
+
+  wrenai-qdrant-1 is inside the same Docker wren network.
+  hostname "qdrant" resolves to wrenai-qdrant-1 internally.
+  It already has persistent volume wrenai_data mounted at:
+  /var/lib/docker/volumes/wrenai_data/_data
+
+DOES IT SURVIVE RESTART?
+  YES — config.yaml is a file on host machine.
+  Change is permanent.
+
+VERIFIED:
+  Document:           233 points after restart 
+  table_descriptions: 115 points after restart 
+  generate_sql API:   working after restart 
+  No redeploy needed after restart 
+
+
+
+
+
+
+
+
+
+File 2: /src/pipelines/indexing/__init__.py
+
+# ADD THIS AT THE BOTTOM OF THIS ENTRY:
+IMPORTANT — DOES IT SURVIVE RESTART?
+  NO — this fix is lost on every docker compose down + up
+  Must be reapplied every time using:
+
+  docker cp /tmp/fix_cleaner.py wrenai-wren-ai-service-1:/tmp/fix_cleaner.py
+  docker exec wrenai-wren-ai-service-1 python3 /tmp/fix_cleaner.py
+  docker restart wrenai-wren-ai-service-1
+
+  However this is less critical now because:
+  Qdrant already has data persisted in wrenai_data volume.
+  This fix is only needed when doing a FRESH deploy/reindex.
