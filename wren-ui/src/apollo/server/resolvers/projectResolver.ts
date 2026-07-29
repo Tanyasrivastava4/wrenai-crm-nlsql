@@ -484,12 +484,23 @@ export class ProjectResolver {
       };
       relations.push(relation);
     }
+    // deduplicate relations — MySQL sometimes returns same FK constraint
+    // multiple times which causes SQLite UNIQUE constraint failure on insert
+    const uniqueRelations = relations.filter(
+      (relation, index, self) =>
+        index ===
+        self.findIndex(
+          (r) =>
+            r.fromColumnId === relation.fromColumnId &&
+            r.toColumnId === relation.toColumnId,
+        ),
+    );
     // group by model
     return models.map(({ id, displayName, referenceName }) => ({
       id,
       displayName,
       referenceName,
-      relations: relations.filter(
+      relations: uniqueRelations.filter(
         (relation) =>
           relation.fromModelId === id &&
           // exclude self-referential relationship
